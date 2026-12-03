@@ -605,6 +605,7 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
     from . import lifetime as LT
     from .config import BTS6
     life_ref = LT.load(Path(BTS6.model_paths["top"]).parent) if _as_bool(params.get("lifetime"), True) else None
+    history = {}     # class probabilities of the earlier analyses, for the card
     if life_ref is not None:
         p_by_k = {}
         for k in LT.steps(len(rows)):
@@ -617,11 +618,13 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
                 X_k, _, _ = feature_frame(ev_k, context, z)
                 span_k = float(ev_k[:, 0].max() - ev_k[:, 0].min())
                 h_k = phase_horizon(span_k) if _as_bool(params.get("phase_models"), True) else None
-                p_by_k[k] = float(classify(X_k, float(params["base_rate"]), horizon=h_k)["anomaly"]["alarm_p"])
+                cls_k = classify(X_k, float(params["base_rate"]), horizon=h_k)
+                p_by_k[k] = float(cls_k["anomaly"]["alarm_p"]); history[k] = (span_k, cls_k["probabilities"])
             except Exception:  # noqa: BLE001 - a prefix that cannot be featurised is skipped, as the service would
                 continue
         if p_by_k:
             cls["anomaly"]["lifetime"] = {**life_ref.significance(p_by_k), "stream_rate_per_day": life_ref.rate_per_day,
+                                          "n_reference": int(len(life_ref.p_life_ref)),
                                           "alarm_level": LIFETIME_ALARM_LEVEL}
     bands = events[:, 2].astype(int) if len(events) else []
     n_g, n_r = int((bands == 0).sum()), int((bands == 1).sum())
@@ -646,7 +649,6 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
             verdict = {k: rep[k] for k in ("verdict", "priority", "summary", "evidence", "suggested_action", "caveats")}
             verdict["source"] = "agent"
     work = Path(work_dir).resolve(); work.mkdir(parents=True, exist_ok=True)
-    plots = plot_lightcurve(events, cls, resource_id, work) if _as_bool(params.get("plot"), True) else []
     a = cls["anomaly"]
     setstr = "{" + "|".join(cls["prediction_set"]) + "}"
     far = a.get("alarm_far")
@@ -732,7 +734,7 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
                     "classification": cls, "context": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in ctx.items()},
                     "context_error": context.get("_error"), "triage": verdict},
         "annotations": skyportal_annotations(cls, verdict, pe), "classifications": skyportal_classifications(cls),
-        "annotations_flat": annotations_for(cls, verdict, pe), "plot_files": plots,
+        "annotations_flat": annotations_for(cls, verdict, pe), "plot_files": [],
     }
     reconstruction = None
     if _as_bool(params.get("reconstruction"), True):
@@ -754,6 +756,13 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
     for key, block in (("forecast", forecast), ("reconstruction", reconstruction), ("pe", pe), ("alerts", alert), ("rare", rare_out)):
         if block is not None:
             result["results"][key] = {k: v for k, v in block.items() if k != "model_lightcurve"}
+    if _as_bool(params.get("plot"), True):
+        try:      # the card; the plain light curve if it cannot be drawn
+            from .card import make_card
+            result["plot_files"] = [make_card(result, rows, work / f"{resource_id}_flare.png", title=str(resource_id), history=history,
+                                              forecast_curves=(forecast or {}).get("model_lightcurve"))]
+        except Exception:  # noqa: BLE001 - the plot is optional
+            result["plot_files"] = plot_lightcurve(events, cls, resource_id, work)
     overlay = join_overlays(reconstruction, forecast)
     if overlay:
         result["model_lightcurve"] = overlay
