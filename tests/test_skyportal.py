@@ -246,3 +246,23 @@ def test_pe_skipped_on_sparse_light_curve():
     rows = [(61312.15, 1, 15.86, 0.03), (61312.21, 2, 15.89, 0.03)]
     r = analyze(rows, None, dict(context="none", plot=False), resource_id="sparse", work_dir=".")
     assert r["results"]["pe"]["status"] == "skipped"
+
+
+def test_card_is_drawn_from_an_analysis(tmp_path):
+    """The card PNG replaces the plain light-curve plot and is drawn from the result of analyze."""
+    from pathlib import Path
+    import numpy as np
+    import pytest
+    from flare.skyportal import analyze
+    pytest.importorskip("matplotlib")
+    rng = np.random.default_rng(3)
+    rows = []
+    for k in range(14):
+        t = 60000.0 + 1.5 * k
+        m = 18.5 + 0.004 * (1.5 * k - 9.0) ** 2
+        rows.append((t, 1, m + rng.normal(0, 0.03), 0.05)); rows.append((t + 0.02, 2, m + 0.1 + rng.normal(0, 0.03), 0.05))
+    r = analyze(sorted(rows), None, dict(context="none"), resource_id="card", work_dir=str(tmp_path))
+    assert len(r["plot_files"]) == 1
+    png = Path(r["plot_files"][0])
+    assert png.name == "card_flare.png" and png.stat().st_size > 20000
+    assert r["results"]["classification"]["anomaly"]["lifetime"]["n_reference"] > 0
