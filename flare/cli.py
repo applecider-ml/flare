@@ -2,6 +2,8 @@
 
     flare predict ZTF19acbzgog ZTF22abkfhua           # JSON to stdout
     flare report  ZTF19acbzgog ZTF22abkfhua -o r.html # the console page
+    flare alerts  ZTF19acbzgog                        # alert-level classifier (BOOM record)
+    flare rare    ZTF19acbzgog                        # score for classes outside the six (BOOM record)
 
 Photometry comes from BOOM when BOOM_URL and credentials are set, otherwise
 from ALeRCE; the host, photo-z, Gaia/WISE and pre-outburst blocks are queried
@@ -43,7 +45,57 @@ def main(argv=None):
         p.add_argument("--scheme", default="bts6", help="bts6 (default); broad5 needs weights trained with scripts/train.py")
         p.add_argument("--horizon", type=float, default=100.0,
                        help="days from first detection to use (default 100)")
+    p = sub.add_parser("rare", help="score for transients outside the six classes, from the BOOM record")
+    p.add_argument("ids", nargs="+", help="ZTF object identifiers")
+    p.add_argument("--models", help="folder of the rare-class model (default: $FLARE_RARE_DIR or models/rare)")
+    p.add_argument("-o", "--out", default=None)
+    p = sub.add_parser("alerts", help="alert-level classifier (eight classes) at the latest alert, from BOOM")
+    p.add_argument("ids", nargs="+", help="ZTF object identifiers")
+    p.add_argument("--models", help="folder of the alert bundle (default: $FLARE_ALERTS_DIR or models/alerts8)")
+    p.add_argument("-o", "--out", default=None)
     a = ap.parse_args(argv)
+
+    if a.cmd == "rare":
+        from . import rare as RR
+        model = RR.load(a.models)
+        results = {}
+        for oid in a.ids:
+            try:
+                results[oid] = r = RR.score_boom(oid, model)
+                if r.get("status") == "ok":
+                    print(f"  {oid}: rare score {r['score']:.3f}  ({r['known_fraction_above']:.1%} of known objects score as high)  "
+                          f"M_peak at nearest galaxy {r['M_peak_nearest_galaxy']}", file=sys.stderr)
+                else:
+                    print(f"  {oid}: {r.get('status')}", file=sys.stderr)
+            except Exception as e:  # noqa: BLE001 - one failed object does not stop the others
+                results[oid] = {"error": f"{type(e).__name__}: {e}"}
+                print(f"  {oid}: FAILED - {e}", file=sys.stderr)
+        text = json.dumps(results, indent=1)
+        if a.out:
+            Path(a.out).write_text(text + "\n")
+        else:
+            print(text)
+        return 0
+
+    if a.cmd == "alerts":
+        from . import alerts as AL
+        clf = AL.load(a.models)
+        results = {}
+        for oid in a.ids:
+            try:
+                results[oid] = AL.classify_boom(oid, clf)
+                r = results[oid]
+                print(f"  {oid}: {r['label']} (p={r['probability']:.2f})  set={{{', '.join(r['prediction_set'])}}}  "
+                      f"{r['n_detections']} alerts", file=sys.stderr)
+            except Exception as e:  # noqa: BLE001 - one failed object does not stop the others
+                results[oid] = {"error": f"{type(e).__name__}: {e}"}
+                print(f"  {oid}: FAILED - {e}", file=sys.stderr)
+        text = json.dumps(results, indent=1)
+        if a.out:
+            open(a.out, "w").write(text)
+        else:
+            print(text)
+        return 0
 
     if a.cmd == "analyze":
         if a.forecast_recipe == "blend" and a.forecast_horizon not in (10, 20):

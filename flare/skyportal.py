@@ -12,7 +12,11 @@ base_rate (0.0326), agent (False; LLM triage through applecider-agents, needs
 ANTHROPIC_API_KEY), plot (True), forecast (True), reconstruction (True; GP curve over the
 observed data, drawn with the forecast as one model light curve), pe (True; SALT3 t0, mB, x1, c
 when the 90% set at the estimation day is exactly {SN_Ia}; "force" for a source already
-confirmed as SN Ia), pe_horizon (5, 10 or 20), redshift, ra, dec.
+confirmed as SN Ia), pe_horizon (5, 10 or 20), redshift, ra, dec, alerts (False; the alert-level
+classifier of flare.alerts on the latest alert of the object: eight classes from the alert values,
+the alert light curve and the BOOM cross matches; the record comes from analysis_parameters
+alert_data when the bridge stages it, otherwise from BOOM with BABAMUL_TOKEN), rare (False; the score of flare.rare
+for classes outside the six, from the same BOOM record).
 """
 from __future__ import annotations
 
@@ -531,6 +535,40 @@ def join_overlays(reconstruction: dict | None, forecast: dict | None) -> dict:
     return {k: v for k, v in joined.items() if v}
 
 
+def alert_block(resource_id: str, params: dict) -> dict:
+    """Eight-class answer of the alert-level classifier (flare.alerts) at the latest alert of the object.
+
+    ``alert_data`` in the parameters is the record BOOM keeps for the object (candidate,
+    prv_candidates, cross_matches); when it is absent the record is fetched from BOOM."""
+    from . import alerts as AL
+    rec = params.get("alert_data") or AL.fetch_boom(resource_id)
+    out = AL.load().predict(rec["candidate"], rec.get("prv_candidates"), rec.get("cross_matches"))
+    out.update(status="ok", candid=rec.get("candid") or rec["candidate"].get("candid"), jd=float(rec["candidate"]["jd"]),
+               proba={k: round(v, 4) for k, v in out["proba"].items()}, probability=round(out["probability"], 4))
+    return out
+
+
+def rare_block(resource_id: str, params: dict) -> dict:
+    """Score of flare.rare for classes outside the six, from the BOOM record of the object (``alert_data`` in the
+    parameters when the bridge stages it, otherwise fetched from BOOM)."""
+    from . import alerts as AL, rare as RR
+    rec = params.get("alert_data") or AL.fetch_boom(resource_id)
+    return RR.load().score_record(rec)
+
+
+def rare_summary(r: dict) -> str:
+    """One clause for the status message."""
+    m = r.get("M_peak_nearest_galaxy")
+    return (f"rare-class score {r['score']:.2f} ({r['known_fraction_above']:.1%} of known objects score as high"
+            + (f", M_peak {m:.1f} at the nearest NED galaxy" if m is not None else "") + ")")
+
+
+def alert_summary(alert: dict) -> str:
+    """One clause for the status message."""
+    return (f"alert classifier ({alert['n_detections']} alerts): {alert['label']} (p={alert['probability']:.2f}), "
+            f"90% set {{{'|'.join(alert['prediction_set'])}}}")
+
+
 def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_dir: str = ".") -> dict:
     """rows: sorted (mjd, fid, mag, magerr) detections; redshift: SkyPortal value or None."""
     from .fetch import to_events
@@ -668,6 +706,22 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
             pe = dict(status="error", reason=f"{type(e).__name__}: {e}")
     if pe and pe.get("status") == "conditional":
         message += "; " + pe_summary(pe)
+    alert = None
+    if _as_bool(params.get("alerts"), False):
+        try:
+            alert = alert_block(resource_id, params)
+        except Exception as e:  # noqa: BLE001 - optional, as the forecast
+            alert = dict(status="error", reason=f"{type(e).__name__}: {e}")
+    if alert and alert.get("status") == "ok":
+        message += "; " + alert_summary(alert)
+    rare_out = None
+    if _as_bool(params.get("rare"), False):
+        try:
+            rare_out = rare_block(resource_id, params)
+        except Exception as e:  # noqa: BLE001 - optional, as the forecast
+            rare_out = dict(status="error", reason=f"{type(e).__name__}: {e}")
+    if rare_out and rare_out.get("status") == "ok":
+        message += "; " + rare_summary(rare_out)
     result = {
         "status": "success", "message": message,
         "results": {"resource_id": resource_id, "n_detections": int(len(events)), "n_rows_input": int(n_input),
@@ -686,7 +740,18 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
             reconstruction = reconstruction_overlay(rows)
         except Exception as e:  # noqa: BLE001 — the overlay is optional, as the forecast
             reconstruction = dict(status="error", reason=f"{type(e).__name__}: {e}")
-    for key, block in (("forecast", forecast), ("reconstruction", reconstruction), ("pe", pe)):
+    if alert and alert.get("status") == "ok":
+        extra = {"flare_alert_class": alert["label"], "flare_alert_p": alert["probability"],
+                 "flare_alert_set": "|".join(alert["prediction_set"])}
+        result["annotations_flat"].update(extra)
+        for row in result["annotations"]:
+            row["data"].update(extra)
+    if rare_out and rare_out.get("status") == "ok":
+        extra = {"flare_rare_score": rare_out["score"], "flare_rare_known_fraction_above": rare_out["known_fraction_above"]}
+        result["annotations_flat"].update(extra)
+        for row in result["annotations"]:
+            row["data"].update(extra)
+    for key, block in (("forecast", forecast), ("reconstruction", reconstruction), ("pe", pe), ("alerts", alert), ("rare", rare_out)):
         if block is not None:
             result["results"][key] = {k: v for k, v in block.items() if k != "model_lightcurve"}
     overlay = join_overlays(reconstruction, forecast)
