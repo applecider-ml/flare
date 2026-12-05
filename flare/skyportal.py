@@ -569,6 +569,22 @@ def alert_summary(alert: dict) -> str:
             f"90% set {{{'|'.join(alert['prediction_set'])}}}")
 
 
+def per_analysis_rows(life_ref, p_by_k: dict, history: dict) -> list[dict]:
+    """The replayed analyses of one light curve, for a view of the run as the detections arrived: at
+    each detection count, the p-value of that analysis alone, the lifetime false-alarm fraction of the
+    analyses up to it (the share of known objects at least as significant over their life) and the
+    class probabilities."""
+    out = []
+    for k in sorted(p_by_k):
+        sig = life_ref.significance({j: p for j, p in p_by_k.items() if j <= k})
+        span_k, probs = history.get(k, (None, None))
+        out.append({"n_detections": int(k), "span_days": round(span_k, 2) if span_k is not None else None,
+                    "alarm_p": round(float(p_by_k[k]), 4),
+                    "false_alarm_fraction": sig["lifetime_false_alarm_fraction"],
+                    "probabilities": probs})
+    return out
+
+
 def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_dir: str = ".") -> dict:
     """rows: sorted (mjd, fid, mag, magerr) detections; redshift: SkyPortal value or None."""
     from .fetch import to_events
@@ -606,6 +622,7 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
     from .config import BTS6
     life_ref = LT.load(Path(BTS6.model_paths["top"]).parent) if _as_bool(params.get("lifetime"), True) else None
     history = {}     # class probabilities of the earlier analyses, for the card
+    per_analysis = None
     if life_ref is not None:
         p_by_k = {}
         for k in LT.steps(len(rows)):
@@ -626,6 +643,8 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
             cls["anomaly"]["lifetime"] = {**life_ref.significance(p_by_k), "stream_rate_per_day": life_ref.rate_per_day,
                                           "n_reference": int(len(life_ref.p_life_ref)),
                                           "alarm_level": LIFETIME_ALARM_LEVEL}
+            history[len(rows)] = (span, cls["probabilities"])
+            per_analysis = per_analysis_rows(life_ref, p_by_k, history)
     bands = events[:, 2].astype(int) if len(events) else []
     n_g, n_r = int((bands == 0).sum()), int((bands == 1).sum())
     verdict = rule_verdict(cls, ctx, int(len(events)), n_g, n_r)
@@ -732,7 +751,8 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
                     "peak_mag_observed": round(peak, 3), "redshift_used": z if z is not None else ctx.get("z_phot"),
                     "redshift_source": "skyportal" if z is not None else ("host photo-z" if ctx.get("z_phot") else None),
                     "classification": cls, "context": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in ctx.items()},
-                    "context_error": context.get("_error"), "triage": verdict},
+                    "context_error": context.get("_error"), "triage": verdict,
+                    **({"per_analysis": per_analysis} if per_analysis else {})},
         "annotations": skyportal_annotations(cls, verdict, pe), "classifications": skyportal_classifications(cls),
         "annotations_flat": annotations_for(cls, verdict, pe), "plot_files": [],
     }
@@ -766,4 +786,9 @@ def analyze(rows, redshift, params: dict | None, resource_id: str = "obj", work_
     overlay = join_overlays(reconstruction, forecast)
     if overlay:
         result["model_lightcurve"] = overlay
+    try:      # what SkyPortal draws for this run; without it SkyPortal builds a default card
+        from .summary_card import summary_card
+        result["summary_card"] = summary_card(result)
+    except Exception:  # noqa: BLE001 - the card is optional
+        pass
     return result
