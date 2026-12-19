@@ -17,10 +17,25 @@ DIRS = [MODELS] + [MODELS / "early" / f"h{h}" for h in (5, 10, 20)]
 
 
 def test_every_model_ships_a_consensus():
+    import lightgbm as lgb
+    import numpy as np
+    import pandas as pd
+    from sklearn.tree._tree import Tree
+
+    rng = np.random.default_rng(0)
     for d in DIRS:
         c = C.load(d)
         assert c is not None and c.fars == (0.01, 0.05, 0.10), d
         assert len(c.pipeline.active_methods) == 14
+        iforest = c.pipeline._scorers["iforest"]._iforest
+        assert all(type(est.tree_) is Tree for est in iforest.estimators_)
+        booster_path = d / "ad_space.txt" if (d / "ad_space.txt").exists() else d / "top.txt"
+        booster = lgb.Booster(model_file=str(booster_path))
+        cols = sorted(set(c.columns) | set(booster.feature_name()))
+        X = pd.DataFrame(rng.normal(size=(2, len(cols))), columns=cols)
+        X[c.ndet_feature] = [6, 25]
+        scored = c.score(X, booster)
+        assert len(scored) == 2 and all(0.0 < row["p_value"] <= 1.0 for row in scored)
 
 
 def test_alarm_is_calibrated_per_detection_count():
